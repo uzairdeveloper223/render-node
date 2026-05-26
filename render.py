@@ -380,6 +380,16 @@ HTML_CONTENT = """
             </div>
         </div>
     </div>
+    <div class="modal-overlay" id="reuseModal">
+        <div class="modal">
+            <h3><i class="fa-solid fa-triangle-exclamation" style="color:var(--warning)"></i> Reuse Existing Frames?</h3>
+            <p id="reuseText">Found X already rendered frames for this project. Would you like to reuse them and only render the remaining frames?</p>
+            <div class="modal-actions">
+                <button class="btn btn-warning" onclick="confirmReuse(true)"><i class="fa-solid fa-arrows-rotate"></i> Reuse & Render Missing</button>
+                <button class="btn btn-danger" onclick="confirmReuse(false)"><i class="fa-solid fa-trash"></i> Re-render All</button>
+            </div>
+        </div>
+    </div>
     <script>
         const AUDIO_CTX = new (window.AudioContext || window.webkitAudioContext)();
         function playDoneSound() {
@@ -471,9 +481,21 @@ HTML_CONTENT = """
             const row = document.getElementById('actionButtons');
             row.innerHTML = `<button class="btn" id="renderBtn" onclick="startRender()"><i class="fa-solid fa-play"></i> Start Render</button>`;
         }
-        async function startRender() {
+        let pendingConfig = null;
+        async function startRender(force = false, reuseExisting = true) {
             if (!currentFile) { log('Please select or upload a .blend file first.', 'error'); return; }
-            const config = { file: currentFile, engine: document.getElementById('engine').value, device: document.getElementById('device').value, samples: parseInt(document.getElementById('samples').value), res: parseInt(document.getElementById('res').value), fps: parseInt(document.getElementById('fps').value), start: parseInt(document.getElementById('startFrame').value), end: parseInt(document.getElementById('endFrame').value) };
+            const config = { 
+                file: currentFile, 
+                engine: document.getElementById('engine').value, 
+                device: document.getElementById('device').value, 
+                samples: parseInt(document.getElementById('samples').value), 
+                res: parseInt(document.getElementById('res').value), 
+                fps: parseInt(document.getElementById('fps').value), 
+                start: parseInt(document.getElementById('startFrame').value), 
+                end: parseInt(document.getElementById('endFrame').value),
+                force: force,
+                reuse_existing: reuseExisting
+            };
             setButtonsRendering();
             document.getElementById('terminal').innerHTML = '';
             document.getElementById('downloadSection').style.display = 'none';
@@ -483,8 +505,41 @@ HTML_CONTENT = """
             document.getElementById('frameText').textContent = `Done: 0 | Remaining: ${totalFrames} (0/${totalFrames})`;
             document.getElementById('sampleText').textContent = `0/${config.samples}`;
             log('Initializing render node...', 'info');
-            const res = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config) });
-            const data = await res.json(); currentJobId = data.job_id; connectWS();
+            
+            const res = await fetch('/api/render', { 
+                method: 'POST', 
+                headers: { 'Content-Type': 'application/json' }, 
+                body: JSON.stringify(config) 
+            });
+            const data = await res.json();
+            
+            if (data.status === 'prompt') {
+                pendingConfig = config;
+                document.getElementById('reuseText').textContent = `Found ${data.existing_count} already rendered frames for this project (out of ${data.total_requested} requested). Would you like to reuse them and only render the remaining frames?`;
+                document.getElementById('reuseModal').style.display = 'flex';
+                setButtonsIdle();
+                log(`Prompted user: ${data.existing_count} existing frames found in target directory.`, 'warn');
+                return;
+            }
+            
+            currentJobId = data.job_id; 
+            connectWS();
+        }
+        async function confirmReuse(reuse) {
+            document.getElementById('reuseModal').style.display = 'none';
+            if (!pendingConfig) return;
+            pendingConfig.force = true;
+            pendingConfig.reuse_existing = reuse;
+            setButtonsRendering();
+            log(reuse ? 'Reusing existing frames and rendering missing ones...' : 'Re-rendering all frames from scratch...', 'info');
+            const res = await fetch('/api/render', { 
+                method: 'POST', 
+                headers: { 'Content-Type': 'application/json' }, 
+                body: JSON.stringify(pendingConfig) 
+            });
+            const data = await res.json();
+            currentJobId = data.job_id;
+            connectWS();
         }
         function askStop() {
             document.getElementById('stopModal').style.display = 'flex';
@@ -603,23 +658,72 @@ with open(sys.argv[-1], "w") as f:
 
 class RenderConfig(BaseModel):
     file: str; engine: str; device: str; samples: int; res: int; fps: int; start: int; end: int
+    force: bool = False
+    reuse_existing: bool = True
 
 @app.post("/api/render")
 async def start_render(config: RenderConfig, background_tasks: BackgroundTasks):
+    is_drive_mounted = Path("/content/drive/MyDrive").exists()
+    blend_stem = Path(config.file).stem
+    if is_drive_mounted:
+        DRIVE_MOUNT.mkdir(parents=True, exist_ok=True)
+        out_dir = DRIVE_MOUNT / blend_stem
+    else:
+        out_dir = RENDER_DIR / blend_stem
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    existing_frames = []
+    for f in range(config.start, config.end + 1):
+        frame_path = out_dir / f"frame_{f:04d}.png"
+        if frame_path.exists() and frame_path.stat().st_size > 0:
+            existing_frames.append(f)
+            
+    if not config.force and len(existing_frames) > 0:
+        return JSONResponse({
+            "status": "prompt",
+            "existing_count": len(existing_frames),
+            "total_requested": config.end - config.start + 1
+        })
+        
     job_id = str(int(time.time()))
     total_frames = config.end - config.start + 1
     manager.create_job(job_id, total_frames)
-    out_dir = RENDER_DIR / job_id; out_dir.mkdir(parents=True, exist_ok=True)
     manager.jobs[job_id]["out_dir"] = str(out_dir)
     manager.jobs[job_id]["fps"] = config.fps
     manager.jobs[job_id]["start_frame"] = config.start
-    out_pattern = str(out_dir / "frame_####")
-    cmd = [BLENDER_BIN, "-b", config.file, "-noaudio", "-E", config.engine, "-s", str(config.start), "-e", str(config.end), "-o", out_pattern, "-F", "PNG", "-x", "1", "-a"]
-    if config.engine == "CYCLES": cmd.extend(["--", "--cycles-device", config.device])
-    background_tasks.add_task(run_blender, job_id, cmd, config)
+    manager.jobs[job_id]["end_frame"] = config.end
+    
+    if config.reuse_existing:
+        frames_to_render = sorted(list(set(range(config.start, config.end + 1)) - set(existing_frames)))
+    else:
+        for f in range(config.start, config.end + 1):
+            frame_path = out_dir / f"frame_{f:04d}.png"
+            if frame_path.exists():
+                try: frame_path.unlink()
+                except: pass
+        frames_to_render = list(range(config.start, config.end + 1))
+        
+    if not frames_to_render:
+        await manager.update_status(job_id, "completed")
+        await manager.add_log(job_id, f"All frames in range {config.start}-{config.end} already exist in {out_dir}. Skipping rendering entirely.")
+        return {"job_id": job_id}
+        
+    ranges = []
+    start = frames_to_render[0]
+    prev = frames_to_render[0]
+    for f in frames_to_render[1:]:
+        if f == prev + 1:
+            prev = f
+        else:
+            ranges.append((start, prev))
+            start = f
+            prev = f
+    ranges.append((start, prev))
+    
+    background_tasks.add_task(run_blender_ranges, job_id, ranges, out_dir, config)
     return {"job_id": job_id}
 
-async def run_blender(job_id, cmd, config):
+async def run_blender_ranges(job_id, ranges, out_dir, config):
     await manager.update_status(job_id, "rendering")
     py_script = f"""
 import bpy
@@ -629,9 +733,6 @@ scene.render.resolution_percentage = {config.res}
 scene.render.fps = {config.fps}
 """
     py_path = Path("/tmp/render_settings.py"); py_path.write_text(py_script)
-    if "--" in cmd:
-        idx = cmd.index("--"); cmd.insert(idx, "--python"); cmd.insert(idx+1, str(py_path))
-    else: cmd.extend(["--python", str(py_path)])
     
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
@@ -641,37 +742,74 @@ scene.render.fps = {config.fps}
     env["MESA_GLSL_VERSION_OVERRIDE"] = "450"
     env["DISPLAY"] = ":99"
     
+    total_frames = config.end - config.start + 1
+    out_pattern = str(out_dir / "frame_####")
+    
+    def get_existing_count():
+        count = 0
+        for f in range(config.start, config.end + 1):
+            frame_path = out_dir / f"frame_{f:04d}.png"
+            if frame_path.exists() and frame_path.stat().st_size > 0:
+                count += 1
+        return count
+
+    await manager.send_progress(job_id, {"type": "frame", "current": get_existing_count(), "total": total_frames})
+    
+    success = True
     try:
-        process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-        manager.jobs[job_id]["process"] = process
-        total_frames = manager.jobs[job_id]["total_frames"]
-        while True:
+        for r_start, r_end in ranges:
             if manager.jobs[job_id].get("killed"):
                 break
-            try:
-                line = await asyncio.wait_for(process.stdout.readline(), timeout=2.0)
-            except asyncio.TimeoutError:
-                continue
-            if not line: break
-            decoded = line.decode('utf-8', errors='ignore').strip()
-            frame_match = re.search(r'Saved:.*?(\\d+)\\.(png|exr|jpg|jpeg|bmp|hdr|tiff|tga)', decoded, re.IGNORECASE)
-            sample_match = re.search(r'Sample (\\d+)/(\\d+)', decoded)
-            if frame_match:
-                current_frame = int(frame_match.group(1))
-                frame_idx = current_frame - config.start + 1
-                await manager.add_log(job_id, decoded)
-                await manager.send_progress(job_id, {"type": "frame", "current": frame_idx, "total": total_frames})
-            elif sample_match:
-                current_sample = int(sample_match.group(1)); total_samples = int(sample_match.group(2))
-                await manager.send_progress(job_id, {"type": "sample", "current": current_sample, "total": total_samples})
-            elif "Error" in decoded or "Fra:" in decoded:
-                await manager.add_log(job_id, decoded)
+            
+            cmd = [BLENDER_BIN, "-b", config.file, "-noaudio", "-E", config.engine, "--python", str(py_path), "-s", str(r_start), "-e", str(r_end), "-o", out_pattern, "-F", "PNG", "-x", "1", "-a"]
+            if config.engine == "CYCLES":
+                cmd.extend(["--", "--cycles-device", config.device])
+                
+            await manager.add_log(job_id, f"Rendering contiguous range: frames {r_start} to {r_end}")
+            
+            process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+            manager.jobs[job_id]["process"] = process
+            
+            while True:
+                if manager.jobs[job_id].get("killed"):
+                    break
+                try:
+                    line = await asyncio.wait_for(process.stdout.readline(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    continue
+                if not line:
+                    break
+                decoded = line.decode('utf-8', errors='ignore').strip()
+                frame_match = re.search(r'Saved:.*?(\\d+)\\.(png|exr|jpg|jpeg|bmp|hdr|tiff|tga)', decoded, re.IGNORECASE)
+                sample_match = re.search(r'Sample (\\d+)/(\\d+)', decoded)
+                if frame_match:
+                    await manager.add_log(job_id, decoded)
+                    current_done = get_existing_count()
+                    await manager.send_progress(job_id, {"type": "frame", "current": current_done, "total": total_frames})
+                elif sample_match:
+                    current_sample = int(sample_match.group(1)); total_samples = int(sample_match.group(2))
+                    await manager.send_progress(job_id, {"type": "sample", "current": current_sample, "total": total_samples})
+                elif "Error" in decoded or "Fra:" in decoded:
+                    await manager.add_log(job_id, decoded)
+                    
+            if not manager.jobs[job_id].get("killed"):
+                await process.wait()
+                if process.returncode != 0:
+                    success = False
+                    await manager.add_log(job_id, f"Subprocess exited with non-zero status for range {r_start}-{r_end}")
+                    break
+            else:
+                success = False
+                break
+                
         if not manager.jobs[job_id].get("killed"):
-            await process.wait()
-            if process.returncode == 0: await manager.update_status(job_id, "completed")
-            else: await manager.update_status(job_id, "failed")
+            if success:
+                await manager.update_status(job_id, "completed")
+            else:
+                await manager.update_status(job_id, "failed")
     except Exception as e:
-        await manager.add_log(job_id, f"Error: {str(e)}"); await manager.update_status(job_id, "failed")
+        await manager.add_log(job_id, f"Error: {str(e)}")
+        await manager.update_status(job_id, "failed")
     finally:
         manager.jobs[job_id]["process"] = None
 
@@ -683,14 +821,22 @@ async def stop_render(job_id: str, keep: bool = True):
     process = job.get("process")
     if process and process.returncode is None:
         job["killed"] = True
-        process.kill()
+        process.terminate()
         await process.wait()
     job["process"] = None
     if not keep:
         out_dir = Path(job["out_dir"])
+        start = job.get("start_frame", 1)
+        end = job.get("end_frame", 1)
         if out_dir.exists():
-            for f in out_dir.glob("*.png"): f.unlink()
-            out_dir.rmdir()
+            for f in range(start, end + 1):
+                frame_path = out_dir / f"frame_{f:04d}.png"
+                if frame_path.exists():
+                    try: frame_path.unlink()
+                    except: pass
+            if not any(out_dir.iterdir()):
+                try: out_dir.rmdir()
+                except: pass
     await manager.update_status(job_id, "stopped")
     return {"success": True, "kept": keep}
 
@@ -711,9 +857,16 @@ async def download(job_id: str, format: str = "zip"):
     out_dir = Path(manager.jobs[job_id]["out_dir"])
     fps = manager.jobs[job_id].get("fps", 24)
     start_frame = manager.jobs[job_id].get("start_frame", 1)
-    pngs = sorted(out_dir.glob("*.png"))
+    end_frame = manager.jobs[job_id].get("end_frame", 1)
+    pngs = []
+    for f in range(start_frame, end_frame + 1):
+        frame_path = out_dir / f"frame_{f:04d}.png"
+        if frame_path.exists() and frame_path.stat().st_size > 0:
+            pngs.append(frame_path)
+            
     if not pngs:
-        return JSONResponse({"error": "No rendered frames found. Did the render finish successfully?"}, 404)
+        return JSONResponse({"error": "No rendered frames found in the specified range. Did the render finish successfully?"}, 404)
+        
     if format == "mp4":
         mp4_path = HOME / f"render_{job_id}.mp4"
         pattern = str(out_dir / "frame_%04d.png")
@@ -722,6 +875,7 @@ async def download(job_id: str, format: str = "zip"):
             "-framerate", str(fps),
             "-start_number", str(start_frame),
             "-i", pattern,
+            "-vframes", str(end_frame - start_frame + 1),
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-crf", "18",

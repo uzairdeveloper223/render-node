@@ -1,6 +1,6 @@
 # Render Node
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/uzairdeveloper223/render-node/blob/main/render.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/uzairdeveloper223/render-node/blob/master/render.ipynb)
 
 Render Node is a high-performance web-based dashboard and headless rendering environment designed to orchestrate Blender rendering jobs programmatically and visually via a clean modern web dashboard.
 

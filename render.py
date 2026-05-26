@@ -479,6 +479,9 @@ HTML_CONTENT = """
             document.getElementById('downloadSection').style.display = 'none';
             document.getElementById('frameBar').style.width = '0%';
             document.getElementById('sampleBar').style.width = '0%';
+            const totalFrames = config.end - config.start + 1;
+            document.getElementById('frameText').textContent = `Done: 0 | Remaining: ${totalFrames} (0/${totalFrames})`;
+            document.getElementById('sampleText').textContent = `0/${config.samples}`;
             log('Initializing render node...', 'info');
             const res = await fetch('/api/render', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config) });
             const data = await res.json(); currentJobId = data.job_id; connectWS();
@@ -514,8 +517,17 @@ HTML_CONTENT = """
                 const msg = JSON.parse(event.data);
                 if (msg.type === 'log') log(msg.data);
                 if (msg.type === 'status') updateStatus(msg.data);
-                if (msg.type === 'frame') { const pct = (msg.current / msg.total) * 100; document.getElementById('frameBar').style.width = pct + '%'; document.getElementById('frameText').textContent = `${msg.current}/${msg.total}`; }
-                if (msg.type === 'sample') { const pct = (msg.current / msg.total) * 100; document.getElementById('sampleBar').style.width = pct + '%'; document.getElementById('sampleText').textContent = `${msg.current}/${msg.total}`; }
+                if (msg.type === 'frame') {
+                    const pct = msg.total > 0 ? (msg.current / msg.total) * 100 : 0;
+                    document.getElementById('frameBar').style.width = pct + '%';
+                    const remaining = Math.max(0, msg.total - msg.current);
+                    document.getElementById('frameText').textContent = `Done: ${msg.current} | Remaining: ${remaining} (${msg.current}/${msg.total})`;
+                }
+                if (msg.type === 'sample') {
+                    const pct = msg.total > 0 ? (msg.current / msg.total) * 100 : 0;
+                    document.getElementById('sampleBar').style.width = pct + '%';
+                    document.getElementById('sampleText').textContent = `${msg.current}/${msg.total}`;
+                }
             };
             wsConn.onclose = () => { wsConn = null; };
         }
@@ -642,8 +654,8 @@ scene.render.fps = {config.fps}
                 continue
             if not line: break
             decoded = line.decode('utf-8', errors='ignore').strip()
-            frame_match = re.search(r'Saved:.*?(\\\\d{4})\\\\.(png|exr|jpg)', decoded)
-            sample_match = re.search(r'Sample (\\\\d+)/(\\\\d+)', decoded)
+            frame_match = re.search(r'Saved:.*?(\\d+)\\.(png|exr|jpg|jpeg|bmp|hdr|tiff|tga)', decoded, re.IGNORECASE)
+            sample_match = re.search(r'Sample (\\d+)/(\\d+)', decoded)
             if frame_match:
                 current_frame = int(frame_match.group(1))
                 frame_idx = current_frame - config.start + 1
